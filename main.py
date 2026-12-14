@@ -49,6 +49,7 @@ hold_tasks: dict[tuple[int, int], asyncio.Task] = {}
 seen_media_groups: dict[str, float] = {}
 last_user_text: dict[tuple[int, int], str] = {}
 last_weekly_msg_ts: dict[tuple[int, int], float] = {}
+last_board_edit: dict[tuple[int, int], float] = {}
 
 # Для внезапных аирдропов в чате
 chat_recent_ts: dict[int, deque] = {}
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS post_events (
     chat_id INTEGER,
     post_msg_id INTEGER,
     post_seq INTEGER DEFAULT 0,
+    announce_msg_id INTEGER DEFAULT 0,
     giveaway_enabled INTEGER DEFAULT 1,
     giveaway_prize INTEGER DEFAULT 1000000,
     giveaway_end_ts INTEGER DEFAULT 0,
@@ -80,6 +82,7 @@ CREATE TABLE IF NOT EXISTS post_events (
     first_enabled INTEGER DEFAULT 1,
     first_prize INTEGER DEFAULT 3000000,
     first_done INTEGER DEFAULT 0,
+    first_winner TEXT DEFAULT '',
     hold_enabled INTEGER DEFAULT 1,
     hold_prize INTEGER DEFAULT 4000000,
     hold_seconds INTEGER DEFAULT 299,
@@ -89,10 +92,12 @@ CREATE TABLE IF NOT EXISTS post_events (
     hold_msg_id INTEGER DEFAULT 0,
     hold_end_ts INTEGER DEFAULT 0,
     hold_done INTEGER DEFAULT 0,
+    hold_winner TEXT DEFAULT '',
     sniper_enabled INTEGER DEFAULT 1,
     sniper_prize INTEGER DEFAULT 2000000,
     sniper_target INTEGER DEFAULT 0,
     sniper_done INTEGER DEFAULT 0,
+    sniper_winner TEXT DEFAULT '',
     valid_comments INTEGER DEFAULT 0,
     PRIMARY KEY (chat_id, post_msg_id)
 )
@@ -163,10 +168,14 @@ def ensure_columns():
     existing = {row[1] for row in cur.fetchall()}
     needed = {
         "post_seq": "INTEGER DEFAULT 0",
+        "announce_msg_id": "INTEGER DEFAULT 0",
+        "first_winner": "TEXT DEFAULT ''",
+        "hold_winner": "TEXT DEFAULT ''",
         "sniper_enabled": "INTEGER DEFAULT 1",
         "sniper_prize": "INTEGER DEFAULT 2000000",
         "sniper_target": "INTEGER DEFAULT 0",
         "sniper_done": "INTEGER DEFAULT 0",
+        "sniper_winner": "TEXT DEFAULT ''",
         "valid_comments": "INTEGER DEFAULT 0",
     }
     for col, col_def in needed.items():
@@ -241,7 +250,7 @@ def get_budget_left(day_key: str | None = None) -> int:
 
 
 def try_spend_budget(amount: int, allow_partial: bool = False) -> int:
-    """Атомарно списывает сумму из дневного лимита 45 млн. Возвращает фактически выделенную сумму."""
+    """Атомарно списывает сумму из дневного лимита 45 млн."""
     if amount <= 0:
         return 0
     day = current_day_key()
@@ -303,9 +312,25 @@ def streak_multiplier(streak: int) -> int:
     return 1
 
 
-async def safe_reply(chat_id: int, reply_to_id: int, text: str):
+def gw_short_progress(valid_comments: int) -> str:
+    if valid_comments < 20:
+        return f"{valid_comments}/20 до 2-х призов"
+    if valid_comments < 40:
+        return f"{valid_comments}/40 до 3-х призов"
+    return f"{valid_comments} 🔥 (макс. банк!)"
+
+
+def gw_board_progress(valid_comments: int, base_prize: int) -> str:
+    if valid_comments < 20:
+        return f"комм: <b>{valid_comments}/20</b> (сейчас 1 приз × {fmt_num(base_prize)}; на 20 комм. → 2 приза)"
+    if valid_comments < 40:
+        return f"комм: <b>{valid_comments}/40</b> (сейчас 2 приза × {fmt_num(base_prize)}; на 40 комм. → 3 × {fmt_num(int(base_prize * 1.5))})"
+    return f"комм: <b>{valid_comments} 🔥</b> (макс. банк: 3 приза × {fmt_num(int(base_prize * 1.5))})"
+
+
+async def safe_reply(chat_id: int, reply_to_id: int, text: str) -> Message | None:
     try:
-        await bot.send_message(
+        return await bot.send_message(
             chat_id,
             text,
             reply_parameters=ReplyParameters(
@@ -316,6 +341,7 @@ async def safe_reply(chat_id: int, reply_to_id: int, text: str):
         )
     except Exception as e:
         logging.error(f"Ошибка отправки сообщения в чат {chat_id}: {e}")
+        return None
 
 
 async def notify_admin_winner(title: str, prize: int, uid: int, username: str, full_name: str, extra: str = ""):
@@ -338,7 +364,113 @@ async def notify_admin_winner(title: str, prize: int, uid: int, username: str, f
         logging.error(f"Не удалось уведомить админа: {e}")
 
 
-# === ЗАВЕРШЕНИЕ ОСНОВНОГО РОЗЫГРЫША («РАСКАЧАЙ БАНК» + СТРИКИ) ===
+# === ЖИВОЕ ТАБЛО СТАТУСА ПОД ПОСТОМ ===
+def build_post_board_text(chat_id: int, post_msg_id: int) -> str | None:
+    cur.execute(
+        """
+        SELECT giveaway_enabled, giveaway_prize, giveaway_end_ts, giveaway_done,
+               first_enabled, first_prize, first_done, first_winner,
+               hold_enabled, hold_prize, hold_seconds, hold_user_id, hold_username, hold_full_name, hold_end_ts, hold_done, hold_winner,
+               sniper_enabled, sniper_prize, sniper_done, sniper_winner,
+               valid_comments
+        FROM post_events
+        WHERE chat_id = ? AND post_msg_id = ?
+        """,
+        (chat_id, post_msg_id),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+
+    (
+        gw_en, gw_prize, gw_end, gw_done,
+        f_en, f_prize, f_done, f_win,
+        h_en, h_prize, h_sec, h_uid, h_uname, h_fname, h_end, h_done, h_win,
+        s_en, s_prize, s_done, s_win,
+        v_cnt,
+    ) = row
+
+    cur.execute("SELECT COUNT(*) FROM post_participants WHERE chat_id = ? AND post_msg_id = ?", (chat_id, post_msg_id))
+    p_cnt = cur.fetchone()[0]
+    now = int(time.time())
+
+    lines = ["🔥 <b>РАЗДАЧИ $LAVE$ ПОД ЭТИМ ПОСТОМ</b>\n"]
+    any_active = False
+
+    if f_en:
+        if f_done:
+            lines.append(f"⚡️ <b>1-й коммент ({fmt_num(f_prize)}):</b> ✅ забрал {f_win or 'участник'}")
+        else:
+            any_active = True
+            lines.append(f"⚡️ <b>1-й коммент:</b> 🟢 свободно — <b>{fmt_num(f_prize)} $LAVE$</b>")
+
+    if h_en:
+        if h_done:
+            lines.append(f"👑 <b>Не перебьют {fmt_sec(h_sec)} ({fmt_num(h_prize)}):</b> ✅ выиграл {h_win or 'участник'}")
+        elif h_uid:
+            any_active = True
+            left_h = max(0, h_end - now)
+            leader = user_tag(h_uid, h_uname, h_fname)
+            lines.append(
+                f"👑 <b>Не перебьют {fmt_sec(h_sec)} ({fmt_num(h_prize)}):</b> ⏳ лидирует {leader} "
+                f"(~{fmt_sec(left_h)} — перебей!)"
+            )
+        else:
+            any_active = True
+            lines.append(
+                f"👑 <b>Не перебьют {fmt_sec(h_sec)}:</b> 🟢 напиши и удержи последний коммент — <b>{fmt_num(h_prize)} $LAVE$</b>"
+            )
+
+    if s_en:
+        if s_done:
+            lines.append(f"🎯 <b>Снайпер ({fmt_num(s_prize)}):</b> ✅ поймал {s_win or 'участник'}")
+        else:
+            any_active = True
+            lines.append(f"🎯 <b>Снайпер (10–30 комм.):</b> 🟢 ждёт секретный номер — <b>{fmt_num(s_prize)} $LAVE$</b>")
+
+    if gw_en:
+        if gw_done:
+            lines.append(f"🎲 <b>Рандом «Раскачай банк»:</b> ✅ завершён (участников: {p_cnt}, комм.: {v_cnt})")
+        else:
+            any_active = True
+            left_g = max(0, gw_end - now)
+            lines.append(
+                f"🎲 <b>Рандом «Раскачай банк» (итоги через ~{fmt_sec(left_g)}):</b>\n"
+                f"   └ Участников: <b>{p_cnt}</b> | {gw_board_progress(v_cnt, gw_prize)}\n"
+                f"   └ <i>Достаточно 1 коммента для участия! Стрик постов даёт шанс x2/x3.</i>"
+            )
+
+    if any_active:
+        lines.append(f"\n<i>Засчитываются тексты от {MIN_TEXT_LEN} символов (без точек и дублей). Пиши 👇</i>")
+    else:
+        lines.append("\n✅ <i>Все раздачи под этим постом завершены.</i>")
+
+    return "\n".join(lines)
+
+
+async def update_post_board(chat_id: int, post_msg_id: int, force: bool = False):
+    key = (chat_id, post_msg_id)
+    now = time.time()
+    if not force and (now - last_board_edit.get(key, 0) < 5):
+        return
+
+    cur.execute("SELECT announce_msg_id FROM post_events WHERE chat_id = ? AND post_msg_id = ?", (chat_id, post_msg_id))
+    row = cur.fetchone()
+    if not row or not row[0]:
+        return
+
+    text = build_post_board_text(chat_id, post_msg_id)
+    if not text:
+        return
+
+    last_board_edit[key] = now
+    try:
+        await bot.edit_message_text(text, chat_id=chat_id, message_id=row[0], parse_mode="HTML")
+    except Exception:
+        pass
+
+
+# === ЗАВЕРШЕНИЕ РАНДОМ-РОЗЫГРЫША («РАСКАЧАЙ БАНК» + СТРИКИ) ===
 async def finish_giveaway(chat_id: int, post_msg_id: int):
     giveaway_tasks.pop((chat_id, post_msg_id), None)
 
@@ -367,25 +499,24 @@ async def finish_giveaway(chat_id: int, post_msg_id: int):
         await safe_reply(
             chat_id,
             post_msg_id,
-            "🎁 <b>Итоги розыгрыша:</b> под этим постом никто не оставил подходящий комментарий — приз остаётся в казне.",
+            "🎲 <b>Итоги РАНДОМ-розыгрыша:</b> под этим постом никто не оставил подходящий комментарий — приз остаётся в казне.",
         )
+        await update_post_board(chat_id, post_msg_id, force=True)
         return
 
-    # Шкала «Раскачай банк»
     if valid_comments >= 40:
         winners_target = 3
         prize_each = int(base_prize * 1.5)
-        tier_label = f"🔥 Планка 40+ комментов пробита ({valid_comments}) — 3 победителя с повышенным призом!"
+        tier_label = f"🔥 Планка 40+ комментов пробита ({valid_comments}) — 3 случайных победителя с повышенным призом!"
     elif valid_comments >= 20:
         winners_target = 2
         prize_each = base_prize
-        tier_label = f"⚡️ Планка 20+ комментов пробита ({valid_comments}) — сразу 2 победителя!"
+        tier_label = f"⚡️ Планка 20+ комментов пробита ({valid_comments}) — сразу 2 случайных победителя!"
     else:
         winners_target = 1
         prize_each = base_prize
-        tier_label = f"💬 Комментариев: {valid_comments} (участников: {len(participants)})"
+        tier_label = f"💬 Комментариев: {valid_comments} | 👥 Участников: {len(participants)}"
 
-    # Учитываем стрики (множители шансов)
     weights = []
     streak_map = {}
     for uid, _, _ in participants:
@@ -405,7 +536,9 @@ async def finish_giveaway(chat_id: int, post_msg_id: int):
         mult = streak_multiplier(streak_map[uid])
         mult_txt = f" (стрик x{mult})" if mult > 1 else ""
         awarded_lines.append(f"• {user_tag(uid, uname, fname)}{mult_txt} — <b>{fmt_num(actual)} $LAVE$</b>")
-        await notify_admin_winner("Победитель розыгрыша", actual, uid, uname, fname, f"пост {post_msg_id}")
+        await notify_admin_winner("Рандом-розыгрыш под постом", actual, uid, uname, fname, f"пост {post_msg_id}")
+
+    await update_post_board(chat_id, post_msg_id, force=True)
 
     if not awarded_lines:
         await safe_reply(
@@ -418,9 +551,9 @@ async def finish_giveaway(chat_id: int, post_msg_id: int):
     await safe_reply(
         chat_id,
         post_msg_id,
-        f"🎉 <b>Розыгрыш завершён!</b>\n"
+        f"🎲 <b>ИТОГИ РАНДОМ-РОЗЫГРЫША!</b>\n"
         f"{tier_label}\n\n"
-        f"<b>Победители:</b>\n" + "\n".join(awarded_lines),
+        f"<b>Случайный выбор среди комментаторов:</b>\n" + "\n".join(awarded_lines),
     )
 
 
@@ -462,11 +595,13 @@ async def finish_hold_game(chat_id: int, post_msg_id: int):
         schedule_hold(chat_id, post_msg_id, end_ts - time.time())
         return
 
+    tag = user_tag(uid, uname, fname)
     cur.execute(
-        "UPDATE post_events SET hold_done = 1 WHERE chat_id = ? AND post_msg_id = ?",
-        (chat_id, post_msg_id),
+        "UPDATE post_events SET hold_done = 1, hold_winner = ? WHERE chat_id = ? AND post_msg_id = ?",
+        (tag, chat_id, post_msg_id),
     )
     conn.commit()
+    await update_post_board(chat_id, post_msg_id, force=True)
 
     actual = try_spend_budget(prize, allow_partial=True)
     if actual <= 0:
@@ -477,13 +612,12 @@ async def finish_hold_game(chat_id: int, post_msg_id: int):
         )
         return
 
-    tag = user_tag(uid, uname, fname)
     await safe_reply(
         chat_id,
         msg_id or post_msg_id,
-        f"👑 <b>Время вышло — комментарий никто не перебил за {fmt_sec(hold_sec)}!</b>\n\n"
-        f"Победитель: {tag}\n"
-        f"Забирает <b>{fmt_num(actual)} $LAVE$</b> 🔥",
+        f"👑 <b>ПОБЕДА В ИГРЕ «{fmt_sec(hold_sec)}»!</b>\n"
+        f"Комментарий {tag} никто не перебил!\n\n"
+        f"Выигрыш: <b>{fmt_num(actual)} $LAVE$</b> 🔥",
     )
     await notify_admin_winner(f"Игра {fmt_sec(hold_sec)}", actual, uid, uname, fname, f"пост {post_msg_id}")
 
@@ -549,7 +683,6 @@ async def on_drop_claim(cb: CallbackQuery):
     if get_setting("exclude_admin", EXCLUDE_ADMIN) and user.id == ADMIN_ID:
         return await cb.answer("Админ в дропах не участвует 😉", show_alert=True)
 
-    # Атомарно забираем дроп из памяти, чтобы второй клик не прошёл
     drop = active_drops.pop(did, None)
     if not drop:
         return await cb.answer("Кто-то оказался быстрее!", show_alert=True)
@@ -703,7 +836,6 @@ async def background_scheduler():
     while True:
         try:
             now_ts = time.time()
-            # 1. Закрываем протухшие дропы (>5 мин)
             for did, drop in list(active_drops.items()):
                 if now_ts - drop["created_at"] > 300:
                     active_drops.pop(did, None)
@@ -716,10 +848,8 @@ async def background_scheduler():
                     except Exception:
                         pass
 
-            # 2. Довыплачиваем очередь рефералов, если открылся новый дневной лимит
             await process_queued_referrals()
 
-            # 3. Авто-итоги недели: воскресенье >= 21:00 МСК
             if get_setting("weekly_enabled", True):
                 now_msk = datetime.now(MSK)
                 main_chat_id = get_setting("main_chat_id", 0)
@@ -777,8 +907,9 @@ def build_status_text() -> str:
         f"<b>Режимы под постами:</b>\n"
         f"• {st('first_enabled')} 1-й коммент: {fmt_num(get_setting('first_prize', 3_000_000))}\n"
         f"• {st('hold_enabled')} Не перебили {fmt_sec(get_setting('hold_seconds', 299))}: {fmt_num(get_setting('hold_prize', 4_000_000))}\n"
+        f"• {st('hold_announce')} Писать о каждом перебиве 4:59\n"
         f"• {st('sniper_enabled')} Снайпер (10–30 комм.): {fmt_num(get_setting('sniper_prize', 2_000_000))}\n"
-        f"• {st('gw_enabled')} Раскачай банк + Стрики: от {fmt_num(get_setting('gw_prize', 1_000_000))} ({get_setting('gw_minutes', 60)} мин)\n\n"
+        f"• {st('gw_enabled')} Рандом «Раскачай банк»: от {fmt_num(get_setting('gw_prize', 1_000_000))} ({get_setting('gw_minutes', 60)} мин)\n\n"
         f"<b>Актив в чате и рост:</b>\n"
         f"• {st('drop_enabled')} Аирдроп: {fmt_num(get_setting('drop_prize', 2_000_000))} (раз в {get_setting('drop_every', 45)} сообщ.)\n"
         f"• {st('weekly_enabled')} Топ недели (вс 21:00): 5 / 3 / 2 млн\n"
@@ -796,18 +927,21 @@ def kb_toggles() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="Игра 4:59", callback_data="tog:hold_enabled"),
             ],
             [
+                InlineKeyboardButton(text="Перебивы 4:59", callback_data="tog:hold_announce"),
                 InlineKeyboardButton(text="Снайпер", callback_data="tog:sniper_enabled"),
-                InlineKeyboardButton(text="Раскачай банк", callback_data="tog:gw_enabled"),
             ],
             [
+                InlineKeyboardButton(text="Рандом банк", callback_data="tog:gw_enabled"),
                 InlineKeyboardButton(text="Аирдропы чата", callback_data="tog:drop_enabled"),
-                InlineKeyboardButton(text="Топ недели", callback_data="tog:weekly_enabled"),
             ],
             [
+                InlineKeyboardButton(text="Топ недели", callback_data="tog:weekly_enabled"),
                 InlineKeyboardButton(text="Рефералка", callback_data="tog:ref_enabled"),
-                InlineKeyboardButton(text="Искл. админа", callback_data="tog:exclude_admin"),
             ],
-            [InlineKeyboardButton(text="Изменить дневной лимит (45кк)", callback_data="edit:daily_limit")],
+            [
+                InlineKeyboardButton(text="Искл. админа", callback_data="tog:exclude_admin"),
+                InlineKeyboardButton(text="Лимит 45кк", callback_data="edit:daily_limit"),
+            ],
         ]
     )
 
@@ -837,7 +971,6 @@ async def cmd_start_private(message: Message, state: FSMContext):
     user = message.from_user
     save_known_user(user.id, user.username or "", user.full_name or "Участник")
 
-    # Проверяем deep-link ?start=ref_12345
     parts = (message.text or "").split(maxsplit=1)
     arg = parts[1].strip() if len(parts) > 1 else ""
 
@@ -907,8 +1040,8 @@ async def menu_posts(message: Message, state: FSMContext):
             [InlineKeyboardButton(text="Приз: игра 4:59", callback_data="edit:hold_prize")],
             [InlineKeyboardButton(text="Время удержания (сек)", callback_data="edit:hold_seconds")],
             [InlineKeyboardButton(text="Приз: Снайпер (10–30)", callback_data="edit:sniper_prize")],
-            [InlineKeyboardButton(text="Базовый приз «Раскачай банк»", callback_data="edit:gw_prize")],
-            [InlineKeyboardButton(text="Длительность розыгрыша (мин)", callback_data="edit:gw_minutes")],
+            [InlineKeyboardButton(text="Базовый приз рандома", callback_data="edit:gw_prize")],
+            [InlineKeyboardButton(text="Длительность рандома (мин)", callback_data="edit:gw_minutes")],
         ]
     )
     await message.answer("⚙️ <b>Настройки активностей под постами:</b>", reply_markup=kb, parse_mode="HTML")
@@ -971,8 +1104,8 @@ async def on_edit_setting(cb: CallbackQuery, state: FSMContext):
     key = cb.data.split(":", 1)[1]
     prompts = {
         "daily_limit": (AdminStates.set_daily_limit, "Введи общий дневной лимит раздач в $LAVE$ (например <code>45000000</code>):"),
-        "gw_prize": (AdminStates.set_gw_prize, "Введи базовый приз «Раскачай банк» (например <code>1000000</code>):"),
-        "gw_minutes": (AdminStates.set_gw_minutes, "Введи длительность розыгрыша под постом в минутах (например <code>60</code>):"),
+        "gw_prize": (AdminStates.set_gw_prize, "Введи базовый приз рандома (например <code>1000000</code>):"),
+        "gw_minutes": (AdminStates.set_gw_minutes, "Введи длительность рандома под постом в минутах (например <code>60</code>):"),
         "first_prize": (AdminStates.set_first_prize, "Введи приз за 1-й комментарий (например <code>3000000</code>):"),
         "hold_prize": (AdminStates.set_hold_prize, "Введи приз за удержание комментария (например <code>4000000</code>):"),
         "hold_seconds": (AdminStates.set_hold_seconds, "Введи время удержания в секундах (4:59 = <code>299</code>):"),
@@ -1006,7 +1139,7 @@ async def show_active(message: Message, state: FSMContext):
     for chat_id, pid, gw_d, gw_end, f_d, h_d, h_uid, h_end, s_d, v_cnt in rows:
         parts = [f"комм: {v_cnt}"]
         if gw_d == 0:
-            parts.append(f"банк ({fmt_sec(max(0, gw_end - now))})")
+            parts.append(f"рандом ({fmt_sec(max(0, gw_end - now))})")
         if f_d == 0:
             parts.append("ждёт 1-й")
         if h_d == 0:
@@ -1021,7 +1154,7 @@ async def show_active(message: Message, state: FSMContext):
 @dp.message(F.text == "Досрочный итог по ID", F.chat.type == "private", F.from_user.id == ADMIN_ID)
 async def ask_instant_draw(message: Message, state: FSMContext):
     await state.set_state(AdminStates.instant_draw_id)
-    await message.answer("Отправь ID поста из «Активных постов», чтобы прямо сейчас подвести итог «Раскачай банк»:")
+    await message.answer("Отправь ID поста из «Активных постов», чтобы прямо сейчас подвести итог рандома:")
 
 
 # === СОХРАНЕНИЕ НАСТРОЕК (FSM) ===
@@ -1038,10 +1171,10 @@ async def save_int_setting(message: Message, state: FSMContext, key: str, label:
 async def s_limit(m: Message, st: FSMContext): await save_int_setting(m, st, "daily_limit", "Дневной лимит ($LAVE$)", 100_000)
 
 @dp.message(AdminStates.set_gw_prize, F.text, F.chat.type == "private", F.from_user.id == ADMIN_ID)
-async def s_gw_p(m: Message, st: FSMContext): await save_int_setting(m, st, "gw_prize", "Базовый приз банка ($LAVE$)")
+async def s_gw_p(m: Message, st: FSMContext): await save_int_setting(m, st, "gw_prize", "Базовый приз рандома ($LAVE$)")
 
 @dp.message(AdminStates.set_gw_minutes, F.text, F.chat.type == "private", F.from_user.id == ADMIN_ID)
-async def s_gw_m(m: Message, st: FSMContext): await save_int_setting(m, st, "gw_minutes", "Длительность розыгрыша (мин)")
+async def s_gw_m(m: Message, st: FSMContext): await save_int_setting(m, st, "gw_minutes", "Длительность рандома (мин)")
 
 @dp.message(AdminStates.set_first_prize, F.text, F.chat.type == "private", F.from_user.id == ADMIN_ID)
 async def s_fp(m: Message, st: FSMContext): await save_int_setting(m, st, "first_prize", "Приз за 1-й коммент ($LAVE$)")
@@ -1127,7 +1260,7 @@ async def cmd_streak_chat(message: Message):
     mult = streak_multiplier(st)
     await message.reply(
         f"🔥 {user_tag(u.id, u.username or '', u.full_name or '')}, твой стрик комментариев под постами: <b>{st}</b>\n"
-        f"Текущий множитель шансов в розыгрышах: <b>x{mult}</b>\n"
+        f"Текущий множитель шансов в рандоме: <b>x{mult}</b>\n"
         f"<i>(3 поста подряд = x2, 5 постов подряд = x3)</i>",
         parse_mode="HTML",
     )
@@ -1189,7 +1322,6 @@ async def on_new_channel_post(message: Message):
     hold_sec = get_setting("hold_seconds", 299)
     sniper_prize = get_setting("sniper_prize", 2_000_000)
 
-    # Включаем только те активности, на которые хватает остатка дневного бюджета
     planned = 0
     first_on = get_setting("first_enabled", True) and (planned + first_prize <= left)
     if first_on:
@@ -1218,13 +1350,13 @@ async def on_new_channel_post(message: Message):
     cur.execute(
         """
         INSERT OR REPLACE INTO post_events (
-            chat_id, post_msg_id, post_seq,
+            chat_id, post_msg_id, post_seq, announce_msg_id,
             giveaway_enabled, giveaway_prize, giveaway_end_ts, giveaway_done,
-            first_enabled, first_prize, first_done,
-            hold_enabled, hold_prize, hold_seconds, hold_done,
-            sniper_enabled, sniper_prize, sniper_target, sniper_done,
+            first_enabled, first_prize, first_done, first_winner,
+            hold_enabled, hold_prize, hold_seconds, hold_done, hold_winner,
+            sniper_enabled, sniper_prize, sniper_target, sniper_done, sniper_winner,
             valid_comments
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?, '', 0)
         """,
         (
             chat_id, post_msg_id, post_seq,
@@ -1236,25 +1368,14 @@ async def on_new_channel_post(message: Message):
     )
     conn.commit()
 
-    lines = ["🔥 <b>Активы под этим постом:</b>\n"]
-    if first_on:
-        lines.append(f"⚡️ <b>1-й комментарий</b> — забирает <b>{fmt_num(first_prize)} $LAVE$</b>!")
-    if hold_on:
-        lines.append(
-            f"👑 <b>Не перебьют {fmt_sec(hold_sec)}</b> — последний коммент забирает <b>{fmt_num(hold_prize)} $LAVE$</b>!"
+    board_text = build_post_board_text(chat_id, post_msg_id)
+    sent = await safe_reply(chat_id, post_msg_id, board_text)
+    if sent:
+        cur.execute(
+            "UPDATE post_events SET announce_msg_id = ? WHERE chat_id = ? AND post_msg_id = ?",
+            (sent.message_id, chat_id, post_msg_id),
         )
-    if sniper_on:
-        lines.append(
-            f"🎯 <b>Снайпер</b> — секретный коммент (между 10-м и 30-м) сразу забирает <b>{fmt_num(sniper_prize)} $LAVE$</b>!"
-        )
-    if gw_on:
-        lines.append(
-            f"🎁 <b>Раскачай банк ({gw_min} мин)</b> — от <b>{fmt_num(gw_prize)} $LAVE$</b> "
-            f"(20+ комм. = 2 победителя, 40+ = 3 по {fmt_num(int(gw_prize * 1.5))}). Стрик постов даёт шанс x2/x3!"
-        )
-    lines.append(f"\n<i>Засчитываются осмысленные тексты от {MIN_TEXT_LEN} символов (без точек и дублей). Пиши 👇</i>")
-
-    await safe_reply(chat_id, post_msg_id, "\n".join(lines))
+        conn.commit()
 
     if gw_on:
         schedule_giveaway(chat_id, post_msg_id, gw_min * 60)
@@ -1280,7 +1401,6 @@ async def on_group_message(message: Message):
     text = (message.text or message.caption or "").strip()
     is_command = text.startswith(("!", "/"))
 
-    # Проверка на осмысленный текст (от 5 символов и не дубль прошлого сообщения подряд)
     clean_low = text.lower()
     prev_text = last_user_text.get((chat_id, user.id), "")
     is_valid_text = (not is_command) and (len(text) >= MIN_TEXT_LEN) and (clean_low != prev_text)
@@ -1335,7 +1455,8 @@ async def on_group_message(message: Message):
     post_msg_id = None
     for cid in dict.fromkeys(candidates):
         cur.execute(
-            "SELECT post_seq, giveaway_done, first_done, first_prize, hold_done, hold_seconds, hold_user_id, "
+            "SELECT post_seq, giveaway_done, giveaway_prize, first_done, first_prize, "
+            "hold_done, hold_prize, hold_seconds, hold_user_id, hold_username, hold_full_name, "
             "sniper_done, sniper_prize, sniper_target, valid_comments "
             "FROM post_events "
             "WHERE chat_id = ? AND post_msg_id = ? AND (giveaway_done = 0 OR first_done = 0 OR hold_done = 0 OR sniper_done = 0)",
@@ -1349,11 +1470,12 @@ async def on_group_message(message: Message):
 
     if post_row and post_msg_id is not None and is_valid_text:
         (
-            post_seq, gw_done, first_done, first_prize,
-            hold_done, hold_sec, hold_uid,
+            post_seq, gw_done, gw_prize, first_done, first_prize,
+            hold_done, hold_prize, hold_sec, hold_uid, hold_uname, hold_fname,
             sniper_done, sniper_prize, sniper_target, valid_comments,
         ) = post_row
 
+        tag = user_tag(user.id, uname, fname)
         valid_comments += 1
         cur.execute(
             "UPDATE post_events SET valid_comments = ? WHERE chat_id = ? AND post_msg_id = ?",
@@ -1380,54 +1502,39 @@ async def on_group_message(message: Message):
                 )
                 conn.commit()
 
-        # 1. Записываем в участники «Раскачай банк»
+        # 1. Записываем в участники рандома «Раскачай банк»
+        is_new_gw = False
         if gw_done == 0:
             cur.execute(
                 "INSERT OR IGNORE INTO post_participants (chat_id, post_msg_id, user_id, username, full_name) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (chat_id, post_msg_id, user.id, uname, fname),
             )
+            if cur.rowcount > 0:
+                is_new_gw = True
             conn.commit()
 
+        cur.execute("SELECT COUNT(*) FROM post_participants WHERE chat_id = ? AND post_msg_id = ?", (chat_id, post_msg_id))
+        p_cnt = cur.fetchone()[0]
+
         # 2. Первый комментарий -> 3.000.000 $LAVE$
+        caught_first = False
+        first_actual = 0
         if first_done == 0:
             cur.execute(
-                "UPDATE post_events SET first_done = 1 WHERE chat_id = ? AND post_msg_id = ? AND first_done = 0",
-                (chat_id, post_msg_id),
+                "UPDATE post_events SET first_done = 1, first_winner = ? WHERE chat_id = ? AND post_msg_id = ? AND first_done = 0",
+                (tag, chat_id, post_msg_id),
             )
             if cur.rowcount > 0:
                 conn.commit()
-                actual = try_spend_budget(first_prize, allow_partial=True)
-                if actual > 0:
-                    tag = user_tag(user.id, uname, fname)
-                    await safe_reply(
-                        chat_id,
-                        message.message_id,
-                        f"⚡️ <b>Первый комментарий пойман!</b>\n"
-                        f"{tag} забирает <b>{fmt_num(actual)} $LAVE$</b> 🚀",
-                    )
-                    await notify_admin_winner("Первый комментарий", actual, user.id, uname, fname, f"пост {post_msg_id}")
+                first_actual = try_spend_budget(first_prize, allow_partial=True)
+                if first_actual > 0:
+                    caught_first = True
+                    await notify_admin_winner("Первый комментарий", first_actual, user.id, uname, fname, f"пост {post_msg_id}")
 
-        # 3. Снайпер (секретный номер комментария) -> 2.000.000 $LAVE$
-        if sniper_done == 0 and sniper_target > 0 and valid_comments >= sniper_target:
-            cur.execute(
-                "UPDATE post_events SET sniper_done = 1 WHERE chat_id = ? AND post_msg_id = ? AND sniper_done = 0",
-                (chat_id, post_msg_id),
-            )
-            if cur.rowcount > 0:
-                conn.commit()
-                actual = try_spend_budget(sniper_prize, allow_partial=True)
-                if actual > 0:
-                    tag = user_tag(user.id, uname, fname)
-                    await safe_reply(
-                        chat_id,
-                        message.message_id,
-                        f"🎯 <b>СНАЙПЕР! В яблочко!</b>\n"
-                        f"{tag} оставил секретный <b>{valid_comments}-й</b> комментарий и забирает <b>{fmt_num(actual)} $LAVE$</b>! 🔥",
-                    )
-                    await notify_admin_winner(f"Снайпер (#{valid_comments})", actual, user.id, uname, fname, f"пост {post_msg_id}")
-
-        # 4. Игра «Не перебили 4:59» -> 4.000.000 $LAVE$
+        # 3. Игра «Не перебили 4:59» -> 4.000.000 $LAVE$
+        hold_changed = False
+        prev_leader_tag = user_tag(hold_uid, hold_uname, hold_fname) if hold_uid else None
         if hold_done == 0 and hold_uid != user.id:
             new_end = int(now_ts) + hold_sec
             cur.execute(
@@ -1438,6 +1545,87 @@ async def on_group_message(message: Message):
             )
             conn.commit()
             schedule_hold(chat_id, post_msg_id, hold_sec)
+            hold_changed = True
+
+        # Формируем единый понятный ответ под комментарием (без лишнего дублирования)
+        reply_parts = []
+
+        if caught_first:
+            reply_parts.append(
+                f"⚡️ <b>Первый комментарий пойман!</b>\n"
+                f"{tag} забирает <b>{fmt_num(first_actual)} $LAVE$</b> 🚀"
+            )
+            if hold_changed and get_setting("hold_announce", True):
+                reply_parts.append(
+                    f"👑 Ты же захватил лидерство в игре <b>«{fmt_sec(hold_sec)}»</b>!\n"
+                    f"Продержись без перебива — заберёшь ещё <b>{fmt_num(hold_prize)} $LAVE$</b> ⏳"
+                )
+        elif hold_changed and get_setting("hold_announce", True):
+            if prev_leader_tag:
+                reply_parts.append(
+                    f"❌ {prev_leader_tag} потерял лидерство!\n"
+                    f"👑 Его место занял {tag} — таймер сброшен на <b>{fmt_sec(hold_sec)}</b> (приз <b>{fmt_num(hold_prize)} $LAVE$</b>)!"
+                )
+            else:
+                reply_parts.append(
+                    f"👑 {tag} захватил лидерство в игре <b>«{fmt_sec(hold_sec)}»</b>!\n"
+                    f"Если никто не перебьёт — заберёшь <b>{fmt_num(hold_prize)} $LAVE$</b> ⏳"
+                )
+
+        if is_new_gw:
+            gw_note = (
+                f"🎲 <i>{tag}, ты в списке участников рандома!</i> "
+                f"(участников: <b>{p_cnt}</b> | комм: <b>{gw_short_progress(valid_comments)}</b>)"
+            )
+            if reply_parts:
+                reply_parts.append(gw_note)
+            else:
+                reply_parts.append(
+                    f"🎟 {tag}, ты записан в <b>рандом-розыгрыш</b> под этим постом!\n"
+                    f"👥 Участников: <b>{p_cnt}</b> | 💬 Комментов: <b>{gw_short_progress(valid_comments)}</b>"
+                )
+
+        if reply_parts:
+            await safe_reply(chat_id, message.message_id, "\n\n".join(reply_parts))
+
+        # 4. Снайпер (секретный номер комментария) -> 2.000.000 $LAVE$
+        caught_sniper = False
+        if sniper_done == 0 and sniper_target > 0 and valid_comments >= sniper_target:
+            cur.execute(
+                "UPDATE post_events SET sniper_done = 1, sniper_winner = ? WHERE chat_id = ? AND post_msg_id = ? AND sniper_done = 0",
+                (tag, chat_id, post_msg_id),
+            )
+            if cur.rowcount > 0:
+                conn.commit()
+                actual = try_spend_budget(sniper_prize, allow_partial=True)
+                if actual > 0:
+                    caught_sniper = True
+                    await safe_reply(
+                        chat_id,
+                        message.message_id,
+                        f"🎯 <b>СНАЙПЕР! В яблочко!</b>\n"
+                        f"{tag} оставил секретный <b>{valid_comments}-й</b> комментарий и забирает <b>{fmt_num(actual)} $LAVE$</b>! 🔥",
+                    )
+                    await notify_admin_winner(f"Снайпер (#{valid_comments})", actual, user.id, uname, fname, f"пост {post_msg_id}")
+
+        # 5. Оповещение о пробитии планок «Раскачай банк» (20 и 40 комментов)
+        if gw_done == 0 and valid_comments == 20:
+            await safe_reply(
+                chat_id,
+                post_msg_id,
+                f"🔥 <b>20 комментариев набрано!</b> Банк рандома прокачан — в конце будет сразу <b>2 победителя</b> "
+                f"по <b>{fmt_num(gw_prize)} $LAVE$</b>! Добейте до 40, чтобы открыть 3 приза по {fmt_num(int(gw_prize * 1.5))}!",
+            )
+        elif gw_done == 0 and valid_comments == 40:
+            await safe_reply(
+                chat_id,
+                post_msg_id,
+                f"🚀 <b>40 комментариев пробито!</b> Максимальный банк рандома открыт — в конце будет <b>3 победителя</b> "
+                f"по <b>{fmt_num(int(gw_prize * 1.5))} $LAVE$</b>!",
+            )
+
+        # Обновляем живое табло в шапке комментов
+        await update_post_board(chat_id, post_msg_id, force=(caught_first or caught_sniper))
 
     # --- Г. СЧЁТЧИК ВНЕЗАПНОГО АИРДРОПА В ЧАТЕ ---
     if is_valid_text and get_setting("drop_enabled", True):
@@ -1448,7 +1636,7 @@ async def on_group_message(message: Message):
 
         drop_every = get_setting("drop_every", 45)
         recent_alive = sum(1 for ts in chat_recent_ts[chat_id] if now_ts - ts <= 600)
-        cooldown_ok = (now_ts - last_drop_ts.get(chat_id, 0)) >= 7200  # не чаще раза в 2 часа
+        cooldown_ok = (now_ts - last_drop_ts.get(chat_id, 0)) >= 7200
 
         if chat_msg_counter[chat_id] >= drop_every and recent_alive >= 5 and cooldown_ok:
             chat_msg_counter[chat_id] = 0
